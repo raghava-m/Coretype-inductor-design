@@ -1,8 +1,8 @@
-"""Echo-only voice WebSocket.
+"""Voice WebSocket.
 
-Uplink audio is 16 kHz s16le mono and is discarded. Downlink audio is a
-24 kHz s16le test tone. VOICE_MODE=live closes the socket and does not
-call a Live API. Audio bytes are never logged.
+Echo mode sends a 24 kHz test tone and discards uplink audio. Live mode
+forwards 16 kHz s16le PCM to Vertex Gemini Live and streams model audio
+back. Audio bytes are never logged.
 """
 
 from __future__ import annotations
@@ -17,6 +17,7 @@ from pathlib import Path
 
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 
+from server.app.live import AudioGate, run_live_session
 from server.app.protocol import ProtocolError, agent_interrupted, parse_control
 
 log = logging.getLogger("voice.ws")
@@ -55,6 +56,13 @@ def load_root_env() -> None:
 
 def _csv_env(name: str) -> set[str]:
     return {item.strip() for item in os.environ.get(name, "").split(",") if item.strip()}
+
+
+def _live_ready() -> bool:
+    return all(
+        os.environ.get(name, "").strip()
+        for name in ("LIVE_MODEL_ID", "GOOGLE_CLOUD_PROJECT", "GOOGLE_CLOUD_LOCATION")
+    )
 
 
 def _positive_float(name: str, default: float) -> float:
@@ -129,18 +137,22 @@ async def _write_loop(
     control_q: asyncio.Queue,
     stop: asyncio.Event,
     drop_audio: asyncio.Event,
+    gate: AudioGate | None = None,
 ) -> None:
     try:
         while not stop.is_set():
             if not control_q.empty():
                 await websocket.send_text(control_q.get_nowait())
                 continue
+            seen = gate.epoch if gate is not None else 0
             try:
                 frame = audio_q.get_nowait()
             except asyncio.QueueEmpty:
                 await asyncio.sleep(0.005)
                 continue
             if drop_audio.is_set() or stop.is_set():
+                continue
+            if gate is not None and (seen != gate.epoch or gate.suppress):
                 continue
             await websocket.send_bytes(frame)
     except asyncio.CancelledError:
@@ -177,10 +189,11 @@ async def voice_socket(websocket: WebSocket) -> None:
 
     mode = os.environ.get("VOICE_MODE", "echo").strip().lower() or "echo"
     if mode == "live":
-        await websocket.close(code=1008, reason="live mode is not available")
-        log.info("closing: live mode is not available")
-        return
-    if mode != "echo":
+        if not _live_ready():
+            await websocket.close(code=1008, reason="live mode is not configured")
+            log.info("closing: live mode is not configured")
+            return
+    elif mode != "echo":
         await websocket.close(code=1008, reason="invalid voice mode")
         log.info("closing: invalid voice mode")
         return
@@ -218,8 +231,28 @@ async def voice_socket(websocket: WebSocket) -> None:
     audio_q: asyncio.Queue = asyncio.Queue(maxsize=AUDIO_QUEUE_MAX)
     control_q: asyncio.Queue = asyncio.Queue(maxsize=CONTROL_QUEUE_MAX)
     drop_audio = asyncio.Event()
-    tone_task = asyncio.create_task(_stream_tone(audio_q, stop, drop_audio))
-    writer_task = asyncio.create_task(_write_loop(websocket, audio_q, control_q, stop, drop_audio))
+    gate = AudioGate() if mode == "live" else None
+    uplink: asyncio.Queue | None = asyncio.Queue(maxsize=AUDIO_QUEUE_MAX) if mode == "live" else None
+    tasks = [
+        asyncio.create_task(_write_loop(websocket, audio_q, control_q, stop, drop_audio, gate)),
+    ]
+    if mode == "live":
+        tasks.append(
+            asyncio.create_task(
+                run_live_session(
+                    websocket=websocket,
+                    session_id=session_id,
+                    uplink=uplink,
+                    audio_q=audio_q,
+                    control_q=control_q,
+                    stop=stop,
+                    gate=gate,
+                    close_session=_close,
+                )
+            )
+        )
+    else:
+        tasks.append(asyncio.create_task(_stream_tone(audio_q, stop, drop_audio)))
     idle_s = _positive_float("IDLE_TIMEOUT_SECONDS", DEFAULT_IDLE_S)
     max_session_s = _positive_float("MAX_SESSION_SECONDS", DEFAULT_MAX_SESSION_S)
     session_started = time.monotonic()
@@ -249,6 +282,8 @@ async def voice_socket(websocket: WebSocket) -> None:
                 if reason:
                     await _close(websocket, stop, reason)
                     break
+                if uplink is not None and raw_bytes:
+                    _offer(uplink, raw_bytes)
                 continue
             raw_text = incoming.get("text")
             if not isinstance(raw_text, str):
@@ -266,14 +301,17 @@ async def voice_socket(websocket: WebSocket) -> None:
                 break
             if msg["type"] == "client.interrupt":
                 log.info("client interrupt")
-                drop_audio.set()
+                if gate is None:
+                    drop_audio.set()
+                else:
+                    gate.bump()
                 _drain(audio_q)
                 _offer(control_q, agent_interrupted(session_id, flush_audio=True))
     finally:
         stop.set()
-        tone_task.cancel()
-        writer_task.cancel()
-        await asyncio.gather(tone_task, writer_task, return_exceptions=True)
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
 
 
 load_root_env()

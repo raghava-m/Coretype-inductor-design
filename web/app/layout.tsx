@@ -1,4 +1,5 @@
 import type { ReactNode } from "react";
+import "./desk.css";
 
 export const metadata = {
   title: "Voice desk",
@@ -8,7 +9,7 @@ export const metadata = {
 export default function RootLayout({ children }: { children: ReactNode }) {
   return (
     <html lang="en">
-      <body style={{ fontFamily: "system-ui, sans-serif", margin: "2rem", maxWidth: "36rem", lineHeight: 1.4 }}>
+      <body className="desk-body">
         {children}
       </body>
     </html>

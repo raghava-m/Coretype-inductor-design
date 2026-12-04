@@ -9,6 +9,7 @@ import {
   startCapture,
   type Capture,
 } from "../lib/audio/capture";
+import { applyDeskEvent, emptyDesk, sampleServerEvents, type DeskState } from "../lib/desk/view";
 import { startPlayback, type Playback } from "../lib/audio/playback";
 import { connectVoiceSocket, type VoiceSocket } from "../lib/ws/client";
 import type { ServerEvent } from "../lib/ws/events";
@@ -24,7 +25,10 @@ type Run = {
 export default function Page() {
   const [status, setStatus] = useState(WS_URL ? "idle" : "error");
   const [detail, setDetail] = useState(WS_URL ? "" : "Set NEXT_PUBLIC_VOICE_WS_URL");
+  const [speaking, setSpeaking] = useState(false);
+  const [desk, setDesk] = useState<DeskState>(emptyDesk);
   const runRef = useRef<Run | null>(null);
+  const playbackRef = useRef<Playback | null>(null);
   const statusRef = useRef(status);
   const playingRef = useRef(false);
   const hotChunks = useRef(0);
@@ -35,12 +39,14 @@ export default function Page() {
     interruptArmed.current = true;
   }
 
-  function onServerEvent(event: ServerEvent, playback: Playback) {
+  function applyServerEvent(event: ServerEvent) {
     if (event.type === "agent.interrupted" && event.payload.flush_audio) {
-      playback.flush();
+      playbackRef.current?.flush();
       playingRef.current = false;
+      setSpeaking(false);
       resetInterrupt();
     }
+    setDesk((current) => applyDeskEvent(current, event));
   }
 
   async function start() {
@@ -58,18 +64,22 @@ export default function Page() {
       stopped = true;
       capture?.stop();
       playback?.close();
+      playbackRef.current = null;
       socket?.close();
       stream?.getTracks().forEach((track) => track.stop());
       void ctx.close();
       void micPromise.catch(() => undefined);
       if (runRef.current?.stop === stop) runRef.current = null;
       playingRef.current = false;
+      setSpeaking(false);
       resetInterrupt();
     };
     runRef.current = { stop };
     statusRef.current = "connecting";
     setStatus("connecting");
     setDetail("");
+    setDesk(emptyDesk);
+    setSpeaking(false);
 
     try {
       await resumePromise;
@@ -80,8 +90,10 @@ export default function Page() {
       }
       playback = await startPlayback(ctx, (playing) => {
         playingRef.current = playing;
+        setSpeaking(playing);
         if (!playing) resetInterrupt();
       });
+      playbackRef.current = playback;
       if (stopped) {
         stop();
         return;
@@ -93,7 +105,7 @@ export default function Page() {
         deskId: DESK_ID,
         preferredLanguage: PREFERRED_LANGUAGE,
         onEvent: (event) => {
-          if (playback) onServerEvent(event, playback);
+          applyServerEvent(event);
         },
         onPcm: (pcm) => playback?.enqueue(pcm),
         onState: (next) => {
@@ -132,7 +144,7 @@ export default function Page() {
       }
       statusRef.current = "open";
       setStatus("open");
-      setDetail("Echo mode is playing a short test tone.");
+      setDetail("");
     } catch (err) {
       const wasStopped = stopped;
       stop();
@@ -152,23 +164,70 @@ export default function Page() {
   }
 
   const running = status === "connecting" || status === "open";
+  const orb = status === "open" && speaking ? "speaking" : status === "open" ? "listening" : "idle";
+  const connection =
+    status === "open" ? "Connected" : status === "connecting" ? "Connecting" : status === "closed" ? "Closed" : status === "error" ? "Error" : "Idle";
 
   return (
-    <main>
-      <h1>Voice desk</h1>
-      <p>Microphone audio streams at 16 kHz. Echo mode returns a 24 kHz test tone that flushes on interrupt.</p>
-      <p aria-live="polite">
-        Status: {status}
-        {detail ? ` — ${detail}` : ""}
-      </p>
-      <p>
-        <button type="button" onClick={() => void start()} disabled={!WS_URL || running}>
-          Start
-        </button>{" "}
-        <button type="button" onClick={stop} disabled={!running}>
-          Stop
-        </button>
-      </p>
+    <main className="desk">
+      <section className="desk-panel" aria-label="Voice">
+        <h1>Voice desk</h1>
+        <div className={`orb orb-${orb}`} role="img" aria-label={`Voice ${orb}`}>
+          {orb}
+        </div>
+        <p className="desk-meta" aria-live="polite">
+          Connection: {connection}
+          {detail ? ` — ${detail}` : ""}
+        </p>
+        <dl className="latency" aria-live="polite">
+          <dt>TTFB</dt>
+          <dd>{desk.latency ? `${desk.latency.ttfb_ms} ms` : "—"}</dd>
+          <dt>Tool</dt>
+          <dd>{desk.latency ? `${desk.latency.tool_ms} ms` : "—"}</dd>
+          <dt>Barge-in</dt>
+          <dd>{desk.latency ? `${desk.latency.barge_in_ms} ms` : "—"}</dd>
+        </dl>
+        <div className="desk-actions">
+          <button type="button" onClick={() => void start()} disabled={!WS_URL || running}>
+            Start
+          </button>
+          <button type="button" onClick={stop} disabled={!running}>
+            Stop
+          </button>
+          {process.env.NODE_ENV === "development" ? (
+            <button
+              type="button"
+              onClick={() => {
+                for (const event of sampleServerEvents()) applyServerEvent(event);
+              }}
+            >
+              Send fake events
+            </button>
+          ) : null}
+        </div>
+      </section>
+      <section className="desk-panel" aria-label="Transcript">
+        <h2>Transcript</h2>
+        {desk.lines.length === 0 ? <p className="empty">Transcript lines show up here.</p> : null}
+        <ol className="transcript">
+          {desk.lines.map((line) =>
+            line.kind === "interrupted" ? (
+              <li key={line.key} className="line-interrupted">
+                Interrupted
+              </li>
+            ) : (
+              <li key={line.key} className={line.partial ? "line-partial" : "line-final"}>
+                <span className="speaker">
+                  {line.speaker}
+                  {line.language ? <span className="language"> · {line.language}</span> : null}
+                  {line.partial ? <span className="language"> · partial</span> : null}
+                </span>
+                {line.text}
+              </li>
+            ),
+          )}
+        </ol>
+      </section>
     </main>
   );
 }
